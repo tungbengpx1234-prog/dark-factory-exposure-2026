@@ -1,8 +1,10 @@
 import copy
+import hmac
 import hashlib
 import json
 import os
 import re
+import secrets
 import threading
 from contextlib import contextmanager
 from functools import cmp_to_key
@@ -72,9 +74,17 @@ def parse_package_key(value):
     return ecosystem, package
 
 
-def migration_signature(payload):
+def migration_signature(payload, secret):
+    if isinstance(secret, str):
+        secret_bytes = secret.encode("utf-8")
+    else:
+        secret_bytes = secret
     raw = canonical_json(payload)
-    return hashlib.sha256((SIGNATURE_FORMAT + "|" + raw).encode("utf-8")).hexdigest()
+    return hmac.new(
+        secret_bytes,
+        (SIGNATURE_FORMAT + "|" + raw).encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
 
 
 def version_in_range(ecosystem, version, range_obj):
@@ -258,9 +268,34 @@ class StateStore:
     def __init__(self, state_path):
         self.state_path = state_path
         self.state_dir = os.path.dirname(state_path)
+        self.signature_secret_path = f"{state_path}.signature_secret"
         self.lock = threading.RLock()
         os.makedirs(self.state_dir, exist_ok=True)
+        self.export_signature_secret = self._load_or_create_signature_secret()
         self.state = self._load_state()
+
+    def _load_or_create_signature_secret(self):
+        if os.path.exists(self.signature_secret_path):
+            with open(self.signature_secret_path, "r", encoding="utf-8") as handle:
+                token = handle.read().strip()
+            if token != "":
+                return token
+
+        token = secrets.token_hex(32)
+        temp_path = f"{self.signature_secret_path}.tmp"
+        with open(temp_path, "w", encoding="utf-8") as handle:
+            handle.write(token)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, self.signature_secret_path)
+
+        dir_fd = os.open(self.state_dir, os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+
+        return token
 
     def _default_state(self):
         return {
@@ -1136,7 +1171,9 @@ class ExposureService:
                     "format": EXPORT_FORMAT,
                     "state": copy.deepcopy(self.store.state),
                 }
-                payload["signature"] = migration_signature(payload)
+                payload["signature"] = migration_signature(
+                    payload, self.store.export_signature_secret
+                )
                 return self._json_response(payload, 200)
 
         @app.post("/_test/import")
@@ -1162,7 +1199,10 @@ class ExposureService:
                         raise ValidationError("invalid export signature")
 
                     payload = {"format": body["format"], "state": body["state"]}
-                    if migration_signature(payload) != body["signature"]:
+                    if (
+                        migration_signature(payload, self.store.export_signature_secret)
+                        != body["signature"]
+                    ):
                         raise ValidationError("invalid export signature")
 
                     imported_state = body["state"]

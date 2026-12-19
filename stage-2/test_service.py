@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import json
 import os
 import tempfile
@@ -272,6 +273,30 @@ class ExposureStage2Tests(unittest.TestCase):
         bad_import = self.client.post("/_test/import", json=bad_doc)
         self.assertEqual(bad_import.status_code, 422)
         self.assertEqual(bad_import.get_json()["error"]["code"], "validation_failed")
+
+    def test_import_rejects_forged_stage2_signature(self):
+        self.reset()
+
+        exported = self.client.get("/_test/export")
+        self.assertEqual(exported.status_code, 200)
+        doc = exported.get_json()
+
+        forged = copy.deepcopy(doc)
+        forged["state"]["highest_day"] = 999
+
+        payload = {"format": forged["format"], "state": forged["state"]}
+        public_style_raw = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        forged["signature"] = hashlib.sha256(
+            ("exposure-stage2-export-signature-v1|" + public_style_raw).encode("utf-8")
+        ).hexdigest()
+
+        imported = self.client.post("/_test/import", json=forged)
+        self.assertEqual(imported.status_code, 422)
+        self.assertEqual(imported.get_json()["error"]["code"], "validation_failed")
+
+        summary = self.client.get("/summary", headers=self.auth("ops-token"))
+        self.assertEqual(summary.status_code, 200)
+        self.assertEqual(summary.get_json()["day"], 0)
 
     def test_dashboard_contract_elements(self):
         page = self.client.get("/dashboard")
