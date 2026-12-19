@@ -252,14 +252,7 @@ class ExposureService:
         return {"introduced": introduced, "fixed": fixed}
 
     def _canonical_path(self):
-        path = request.path
-        if path.startswith("/advisories/") and path.endswith("/exploited"):
-            return "/advisories/{advisory_id}/exploited"
-        if path.startswith("/deployments/") and path.endswith("/scans"):
-            return "/deployments/{deployment_id}/scans"
-        if path.startswith("/deployments/") and path.endswith("/changes"):
-            return "/deployments/{deployment_id}/changes"
-        return path
+        return request.path
 
     def _get_auth_token(self):
         auth_value = request.headers.get("Authorization")
@@ -455,6 +448,489 @@ class ExposureService:
             "payload": payload,
         }
 
+    def _validate_export_snapshot(self, snapshot):
+        self._require_exact_fields(
+            snapshot,
+            {"teams", "deployments", "feed_token", "scanner_token", "ops_token"},
+        )
+
+        if not isinstance(snapshot["teams"], list):
+            raise ValidationError("invalid reset teams")
+        if not isinstance(snapshot["deployments"], list):
+            raise ValidationError("invalid reset deployments")
+
+        self._validate_token(snapshot["feed_token"])
+        self._validate_token(snapshot["scanner_token"])
+        self._validate_token(snapshot["ops_token"])
+
+        team_ids = set()
+        for team_item in snapshot["teams"]:
+            self._require_exact_fields(team_item, {"team_id", "token"})
+            team_id = self._validate_id(team_item["team_id"])
+            self._validate_token(team_item["token"])
+            if team_id in team_ids:
+                raise ValidationError("duplicate reset team")
+            team_ids.add(team_id)
+
+        deployment_ids = set()
+        for dep_item in snapshot["deployments"]:
+            self._require_exact_fields(
+                dep_item,
+                {"deployment_id", "team_id", "criticality", "windows"},
+            )
+            dep_id = self._validate_id(dep_item["deployment_id"])
+            team_id = self._validate_id(dep_item["team_id"])
+            self._validate_criticality(dep_item["criticality"])
+            windows = self._validate_windows(dep_item["windows"])
+            if team_id not in team_ids:
+                raise ValidationError("reset deployment references unknown team")
+            if dep_id in deployment_ids:
+                raise ValidationError("duplicate reset deployment")
+            if windows != dep_item["windows"]:
+                raise ValidationError("reset deployment windows must be sorted")
+            deployment_ids.add(dep_id)
+
+    def _validate_imported_state(self, imported_state):
+        self._require_exact_fields(
+            imported_state,
+            {
+                "format",
+                "highest_day",
+                "reset",
+                "teams",
+                "deployments",
+                "roles",
+                "active_tokens",
+                "token_history",
+                "token_events",
+                "releases",
+                "release_events",
+                "advisories",
+                "advisory_events",
+                "scan_events",
+                "plans",
+                "plan_events",
+                "exposures_open",
+                "exposures_history",
+                "idempotency",
+            },
+        )
+
+        if imported_state.get("format") != STATE_FORMAT:
+            raise ValidationError("invalid state format")
+        if not is_int(imported_state["highest_day"]) or imported_state["highest_day"] < 0:
+            raise ValidationError("invalid highest_day")
+
+        if imported_state["reset"] is not None:
+            if not isinstance(imported_state["reset"], dict):
+                raise ValidationError("invalid reset snapshot")
+            self._validate_export_snapshot(imported_state["reset"])
+
+        if not isinstance(imported_state["teams"], dict):
+            raise ValidationError("invalid teams")
+        if not isinstance(imported_state["deployments"], dict):
+            raise ValidationError("invalid deployments")
+        if not isinstance(imported_state["roles"], dict):
+            raise ValidationError("invalid roles")
+        if not isinstance(imported_state["active_tokens"], dict):
+            raise ValidationError("invalid active_tokens")
+        if not isinstance(imported_state["token_history"], dict):
+            raise ValidationError("invalid token_history")
+        if not isinstance(imported_state["token_events"], list):
+            raise ValidationError("invalid token_events")
+        if not isinstance(imported_state["releases"], dict):
+            raise ValidationError("invalid releases")
+        if not isinstance(imported_state["release_events"], list):
+            raise ValidationError("invalid release_events")
+        if not isinstance(imported_state["advisories"], dict):
+            raise ValidationError("invalid advisories")
+        if not isinstance(imported_state["advisory_events"], list):
+            raise ValidationError("invalid advisory_events")
+        if not isinstance(imported_state["scan_events"], list):
+            raise ValidationError("invalid scan_events")
+        if not isinstance(imported_state["plans"], dict):
+            raise ValidationError("invalid plans")
+        if not isinstance(imported_state["plan_events"], list):
+            raise ValidationError("invalid plan_events")
+        if not isinstance(imported_state["exposures_open"], dict):
+            raise ValidationError("invalid exposures_open")
+        if not isinstance(imported_state["exposures_history"], list):
+            raise ValidationError("invalid exposures_history")
+        if not isinstance(imported_state["idempotency"], dict):
+            raise ValidationError("invalid idempotency")
+
+        teams = imported_state["teams"]
+        deployments = imported_state["deployments"]
+        roles = imported_state["roles"]
+        active_tokens = imported_state["active_tokens"]
+        token_history = imported_state["token_history"]
+        releases = imported_state["releases"]
+        advisories = imported_state["advisories"]
+
+        for token, value in token_history.items():
+            self._validate_token(token)
+            if value is not True:
+                raise ValidationError("invalid token_history entry")
+
+        for team_key, team in teams.items():
+            self._validate_id(team_key)
+            if not isinstance(team, dict):
+                raise ValidationError("invalid team record")
+            self._require_exact_fields(team, {"team_id", "token"})
+            if team["team_id"] != team_key:
+                raise ValidationError("team key mismatch")
+            self._validate_token(team["token"])
+
+        for dep_key, dep in deployments.items():
+            self._validate_id(dep_key)
+            if not isinstance(dep, dict):
+                raise ValidationError("invalid deployment record")
+            self._require_exact_fields(
+                dep,
+                {
+                    "deployment_id",
+                    "team_id",
+                    "criticality",
+                    "windows",
+                    "packages",
+                    "last_scan_day",
+                    "changes",
+                },
+            )
+            if dep["deployment_id"] != dep_key:
+                raise ValidationError("deployment key mismatch")
+            team_id = self._validate_id(dep["team_id"])
+            if team_id not in teams:
+                raise ValidationError("deployment references unknown team")
+            self._validate_criticality(dep["criticality"])
+
+            windows = self._validate_windows(dep["windows"])
+            if windows != dep["windows"]:
+                raise ValidationError("deployment windows must be sorted")
+
+            if dep["last_scan_day"] is not None and (
+                not is_int(dep["last_scan_day"]) or dep["last_scan_day"] < 0
+            ):
+                raise ValidationError("invalid deployment last_scan_day")
+
+            if not isinstance(dep["packages"], list):
+                raise ValidationError("invalid deployment packages")
+            seen_packages = set()
+            sorted_packages = sorted(dep["packages"], key=lambda item: item["package"])
+            if dep["packages"] != sorted_packages:
+                raise ValidationError("deployment packages must be package-sorted")
+            for pkg_item in dep["packages"]:
+                self._require_exact_fields(pkg_item, {"package", "version"})
+                package_name = self._validate_package(pkg_item["package"])
+                version = self._validate_version(pkg_item["version"])
+                if package_name in seen_packages:
+                    raise ValidationError("duplicate deployment package")
+                seen_packages.add(package_name)
+
+                released_versions = releases.get(package_name, [])
+                if version not in released_versions:
+                    raise ValidationError("deployment package references unknown release")
+
+            if not isinstance(dep["changes"], list):
+                raise ValidationError("invalid deployment changes")
+            for change in dep["changes"]:
+                if not isinstance(change, dict):
+                    raise ValidationError("invalid deployment change record")
+                self._require_exact_fields(change, {"day"}, {"criticality", "windows"})
+                self._validate_day(change["day"])
+                if "criticality" not in change and "windows" not in change:
+                    raise ValidationError("deployment change missing fields")
+                if "criticality" in change:
+                    self._validate_criticality(change["criticality"])
+                if "windows" in change:
+                    change_windows = self._validate_windows(change["windows"])
+                    if change_windows != change["windows"]:
+                        raise ValidationError("deployment change windows must be sorted")
+
+        self._require_exact_fields(roles, {"feed", "scanner", "ops"})
+        expected_active_tokens = {}
+        for role_name in ("feed", "scanner", "ops"):
+            role_token = self._validate_token(roles[role_name])
+            expected_active_tokens[role_token] = {"type": role_name}
+            if role_token not in token_history:
+                raise ValidationError("role token missing from token_history")
+
+        for team_id, team in teams.items():
+            team_token = team["token"]
+            expected_active_tokens[team_token] = {"type": "team", "team_id": team_id}
+            if team_token not in token_history:
+                raise ValidationError("team token missing from token_history")
+
+        if set(active_tokens.keys()) != set(expected_active_tokens.keys()):
+            raise ValidationError("active_tokens does not match current callers")
+        for token, expected_value in expected_active_tokens.items():
+            active_value = active_tokens.get(token)
+            if not isinstance(active_value, dict):
+                raise ValidationError("invalid active token record")
+            if active_value != expected_value:
+                raise ValidationError("active token caller mismatch")
+
+        for package_name, versions in releases.items():
+            self._validate_package(package_name)
+            if not isinstance(versions, list):
+                raise ValidationError("invalid releases list")
+            previous = None
+            seen = set()
+            for version in versions:
+                self._validate_version(version)
+                if version in seen:
+                    raise ValidationError("duplicate release version")
+                seen.add(version)
+                if previous is not None and compare_versions(previous, version) >= 0:
+                    raise ValidationError("release versions must be sorted and unique")
+                previous = version
+
+        for advisory_id, advisory in advisories.items():
+            self._validate_id(advisory_id)
+            if not isinstance(advisory, dict):
+                raise ValidationError("invalid advisory record")
+            self._require_exact_fields(
+                advisory,
+                {
+                    "advisory_id",
+                    "package",
+                    "ranges",
+                    "severity",
+                    "likelihood",
+                    "published_day",
+                    "exploited_day",
+                },
+            )
+            if advisory["advisory_id"] != advisory_id:
+                raise ValidationError("advisory key mismatch")
+            self._validate_package(advisory["package"])
+
+            ranges = advisory["ranges"]
+            if not isinstance(ranges, list) or len(ranges) < 1 or len(ranges) > 10:
+                raise ValidationError("invalid advisory ranges")
+            for range_obj in ranges:
+                self._validate_range(range_obj)
+
+            if not is_int(advisory["severity"]) or advisory["severity"] < 0 or advisory["severity"] > 100:
+                raise ValidationError("invalid advisory severity")
+            if (
+                not is_int(advisory["likelihood"])
+                or advisory["likelihood"] < 0
+                or advisory["likelihood"] > 1000
+            ):
+                raise ValidationError("invalid advisory likelihood")
+
+            self._validate_day(advisory["published_day"])
+            if advisory["exploited_day"] is not None:
+                self._validate_day(advisory["exploited_day"])
+
+        for token_event in imported_state["token_events"]:
+            if not isinstance(token_event, dict):
+                raise ValidationError("invalid token event")
+            self._require_exact_fields(token_event, {"day", "token"}, {"role", "team_id"})
+            self._validate_day(token_event["day"])
+            token = self._validate_token(token_event["token"])
+            if token not in token_history:
+                raise ValidationError("token event references unknown token")
+            has_role = "role" in token_event
+            has_team = "team_id" in token_event
+            if has_role == has_team:
+                raise ValidationError("token event must target role or team")
+            if has_role:
+                if token_event["role"] not in ("feed", "scanner"):
+                    raise ValidationError("invalid token event role")
+            if has_team:
+                team_id = self._validate_id(token_event["team_id"])
+                if team_id not in teams:
+                    raise ValidationError("token event references unknown team")
+
+        for release_event in imported_state["release_events"]:
+            if not isinstance(release_event, dict):
+                raise ValidationError("invalid release event")
+            self._require_exact_fields(release_event, {"package", "version", "day"})
+            package_name = self._validate_package(release_event["package"])
+            version = self._validate_version(release_event["version"])
+            self._validate_day(release_event["day"])
+            if version not in releases.get(package_name, []):
+                raise ValidationError("release event references unknown release")
+
+        for advisory_event in imported_state["advisory_events"]:
+            if not isinstance(advisory_event, dict):
+                raise ValidationError("invalid advisory event")
+            event_type = advisory_event.get("event")
+            if event_type == "published":
+                self._require_exact_fields(advisory_event, {"event", "advisory"})
+                if not isinstance(advisory_event["advisory"], dict):
+                    raise ValidationError("invalid published advisory event")
+                advisory_id = advisory_event["advisory"].get("advisory_id")
+                if advisory_id not in advisories:
+                    raise ValidationError("published advisory event references unknown advisory")
+            elif event_type == "exploited":
+                self._require_exact_fields(advisory_event, {"event", "advisory_id", "day"})
+                advisory_id = self._validate_id(advisory_event["advisory_id"])
+                self._validate_day(advisory_event["day"])
+                if advisory_id not in advisories:
+                    raise ValidationError("exploited advisory event references unknown advisory")
+            else:
+                raise ValidationError("invalid advisory event type")
+
+        for scan_event in imported_state["scan_events"]:
+            if not isinstance(scan_event, dict):
+                raise ValidationError("invalid scan event")
+            self._require_exact_fields(scan_event, {"deployment_id", "day", "packages"})
+            dep_id = self._validate_id(scan_event["deployment_id"])
+            self._validate_day(scan_event["day"])
+            if dep_id not in deployments:
+                raise ValidationError("scan event references unknown deployment")
+            if not isinstance(scan_event["packages"], list):
+                raise ValidationError("invalid scan packages")
+            seen_packages = set()
+            for pkg_item in scan_event["packages"]:
+                self._require_exact_fields(pkg_item, {"package", "version"})
+                package_name = self._validate_package(pkg_item["package"])
+                version = self._validate_version(pkg_item["version"])
+                if package_name in seen_packages:
+                    raise ValidationError("duplicate scan package")
+                seen_packages.add(package_name)
+                if version not in releases.get(package_name, []):
+                    raise ValidationError("scan event references unknown release")
+
+        def validate_plan_shape(plan_obj):
+            if not isinstance(plan_obj, dict):
+                raise ValidationError("invalid plan record")
+            self._require_exact_fields(plan_obj, {"day", "slots", "upgrades"})
+            self._validate_day(plan_obj["day"])
+            if not is_int(plan_obj["slots"]) or plan_obj["slots"] < 0 or plan_obj["slots"] > 1000:
+                raise ValidationError("invalid plan slots")
+            if not isinstance(plan_obj["upgrades"], list):
+                raise ValidationError("invalid plan upgrades")
+
+            seen_pairs = set()
+            for upgrade in plan_obj["upgrades"]:
+                self._require_exact_fields(upgrade, {"deployment_id", "package", "version"})
+                dep_id = self._validate_id(upgrade["deployment_id"])
+                package_name = self._validate_package(upgrade["package"])
+                version = self._validate_version(upgrade["version"])
+                if dep_id not in deployments:
+                    raise ValidationError("plan references unknown deployment")
+                if version not in releases.get(package_name, []):
+                    raise ValidationError("plan references unknown release")
+                pair = (dep_id, package_name)
+                if pair in seen_pairs:
+                    raise ValidationError("duplicate plan upgrade target")
+                seen_pairs.add(pair)
+
+        for day_key, plan in imported_state["plans"].items():
+            if not isinstance(day_key, str) or not day_key.isdigit():
+                raise ValidationError("invalid plan key")
+            validate_plan_shape(plan)
+            if int(day_key) != plan["day"]:
+                raise ValidationError("plan key/day mismatch")
+
+        for plan_event in imported_state["plan_events"]:
+            validate_plan_shape(plan_event)
+
+        for exposure_key, exposure in imported_state["exposures_open"].items():
+            if not isinstance(exposure_key, str) or "|" not in exposure_key:
+                raise ValidationError("invalid exposure key")
+            dep_id_key, advisory_id_key = exposure_key.split("|", 1)
+            if dep_id_key == "" or advisory_id_key == "":
+                raise ValidationError("invalid exposure key")
+            if not isinstance(exposure, dict):
+                raise ValidationError("invalid exposure record")
+            self._require_exact_fields(
+                exposure,
+                {"deployment_id", "advisory_id", "package", "version", "opened_day", "fix_by"},
+            )
+
+            dep_id = self._validate_id(exposure["deployment_id"])
+            advisory_id = self._validate_id(exposure["advisory_id"])
+            if dep_id != dep_id_key or advisory_id != advisory_id_key:
+                raise ValidationError("exposure key mismatch")
+            if dep_id not in deployments:
+                raise ValidationError("exposure references unknown deployment")
+            if advisory_id not in advisories:
+                raise ValidationError("exposure references unknown advisory")
+
+            package_name = self._validate_package(exposure["package"])
+            version = self._validate_version(exposure["version"])
+            self._validate_day(exposure["opened_day"])
+            if not is_int(exposure["fix_by"]) or exposure["fix_by"] < exposure["opened_day"]:
+                raise ValidationError("invalid exposure fix_by")
+
+            advisory = advisories[advisory_id]
+            if package_name != advisory["package"]:
+                raise ValidationError("exposure package/advisory mismatch")
+
+            dep_package_map = {
+                item["package"]: item["version"] for item in deployments[dep_id]["packages"]
+            }
+            if dep_package_map.get(package_name) != version:
+                raise ValidationError("exposure version does not match deployment")
+            if not version_in_ranges(version, advisory["ranges"]):
+                raise ValidationError("exposure version does not match advisory ranges")
+
+            expected_fix_by = fix_by_for_severity(exposure["opened_day"], advisory["severity"])
+            if exposure["fix_by"] != expected_fix_by:
+                raise ValidationError("exposure fix_by mismatch")
+
+        for history_item in imported_state["exposures_history"]:
+            if not isinstance(history_item, dict):
+                raise ValidationError("invalid exposure history record")
+            self._require_exact_fields(
+                history_item,
+                {
+                    "deployment_id",
+                    "advisory_id",
+                    "package",
+                    "version",
+                    "opened_day",
+                    "fix_by",
+                    "closed_day",
+                },
+            )
+            dep_id = self._validate_id(history_item["deployment_id"])
+            advisory_id = self._validate_id(history_item["advisory_id"])
+            if dep_id not in deployments:
+                raise ValidationError("exposure history references unknown deployment")
+            if advisory_id not in advisories:
+                raise ValidationError("exposure history references unknown advisory")
+            package_name = self._validate_package(history_item["package"])
+            self._validate_version(history_item["version"])
+            self._validate_day(history_item["opened_day"])
+            if not is_int(history_item["fix_by"]) or history_item["fix_by"] < history_item["opened_day"]:
+                raise ValidationError("invalid exposure history fix_by")
+            if history_item["closed_day"] is not None:
+                self._validate_day(history_item["closed_day"])
+                if history_item["closed_day"] < history_item["opened_day"]:
+                    raise ValidationError("invalid exposure history closed_day")
+            if package_name != advisories[advisory_id]["package"]:
+                raise ValidationError("exposure history package/advisory mismatch")
+
+        for scope, scope_records in imported_state["idempotency"].items():
+            if not isinstance(scope, str) or scope == "":
+                raise ValidationError("invalid idempotency scope")
+            if not isinstance(scope_records, dict):
+                raise ValidationError("invalid idempotency scope records")
+            for idem_key, record in scope_records.items():
+                if not isinstance(idem_key, str) or len(idem_key) < 1 or len(idem_key) > 200:
+                    raise ValidationError("invalid idempotency record key")
+                if not isinstance(record, dict):
+                    raise ValidationError("invalid idempotency record")
+                self._require_exact_fields(record, {"path", "body", "status", "payload"})
+                if not isinstance(record["path"], str) or not record["path"].startswith("/"):
+                    raise ValidationError("invalid idempotency path")
+                if not isinstance(record["body"], str):
+                    raise ValidationError("invalid idempotency body")
+                if not is_int(record["status"]) or record["status"] < 100 or record["status"] > 599:
+                    raise ValidationError("invalid idempotency status")
+                try:
+                    parsed_body = json.loads(record["body"])
+                except json.JSONDecodeError as exc:
+                    raise ValidationError("invalid idempotency canonical body") from exc
+                if not isinstance(parsed_body, dict):
+                    raise ValidationError("invalid idempotency canonical body")
+
     def _finalize_day_on_success(self, state, status, day):
         if status in (200, 201) and day > state["highest_day"]:
             state["highest_day"] = day
@@ -621,68 +1097,7 @@ class ExposureService:
                     imported_state = body["state"]
                     if not isinstance(imported_state, dict):
                         raise ValidationError("imported state must be an object")
-                    if imported_state.get("format") != STATE_FORMAT:
-                        raise ValidationError("invalid state format")
-
-                    # Validate required top-level structure and known field names.
-                    self._require_exact_fields(
-                        imported_state,
-                        {
-                            "format",
-                            "highest_day",
-                            "reset",
-                            "teams",
-                            "deployments",
-                            "roles",
-                            "active_tokens",
-                            "token_history",
-                            "token_events",
-                            "releases",
-                            "release_events",
-                            "advisories",
-                            "advisory_events",
-                            "scan_events",
-                            "plans",
-                            "plan_events",
-                            "exposures_open",
-                            "exposures_history",
-                            "idempotency",
-                        },
-                    )
-
-                    if not is_int(imported_state["highest_day"]) or imported_state["highest_day"] < 0:
-                        raise ValidationError("invalid highest_day")
-
-                    # Minimal deep shape checks to reject foreign documents.
-                    if not isinstance(imported_state["teams"], dict):
-                        raise ValidationError("invalid teams")
-                    if not isinstance(imported_state["deployments"], dict):
-                        raise ValidationError("invalid deployments")
-                    if not isinstance(imported_state["roles"], dict):
-                        raise ValidationError("invalid roles")
-                    if not isinstance(imported_state["active_tokens"], dict):
-                        raise ValidationError("invalid active_tokens")
-                    if not isinstance(imported_state["token_history"], dict):
-                        raise ValidationError("invalid token_history")
-                    if not isinstance(imported_state["releases"], dict):
-                        raise ValidationError("invalid releases")
-                    if not isinstance(imported_state["advisories"], dict):
-                        raise ValidationError("invalid advisories")
-                    if not isinstance(imported_state["plans"], dict):
-                        raise ValidationError("invalid plans")
-                    if not isinstance(imported_state["exposures_open"], dict):
-                        raise ValidationError("invalid exposures_open")
-                    if not isinstance(imported_state["idempotency"], dict):
-                        raise ValidationError("invalid idempotency")
-
-                    # Verify current tokens are all in token history.
-                    for token in imported_state["roles"].values():
-                        if token is not None and token not in imported_state["token_history"]:
-                            raise ValidationError("role token missing from token history")
-                    for team in imported_state["teams"].values():
-                        token = team.get("token")
-                        if token not in imported_state["token_history"]:
-                            raise ValidationError("team token missing from token history")
+                    self._validate_imported_state(imported_state)
 
                     self.store.state = imported_state
                     self.store.save()

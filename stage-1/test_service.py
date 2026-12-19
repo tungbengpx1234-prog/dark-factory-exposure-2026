@@ -229,6 +229,70 @@ class ExposureServiceTests(unittest.TestCase):
         self.assertEqual(replay.status_code, 201)
         self.assertEqual(replay.get_json(), first.get_json())
 
+    def test_idempotency_key_reuse_on_different_concrete_path(self):
+        payload = {
+            "teams": [{"team_id": "t1", "token": "team-t1"}],
+            "deployments": [
+                {
+                    "deployment_id": "d1",
+                    "team_id": "t1",
+                    "criticality": 3,
+                    "windows": [0, 1, 4],
+                },
+                {
+                    "deployment_id": "d2",
+                    "team_id": "t1",
+                    "criticality": 2,
+                    "windows": [0, 2],
+                },
+            ],
+            "feed_token": "feed-token",
+            "scanner_token": "scanner-token",
+            "ops_token": "ops-token",
+        }
+        self.assertEqual(self.client.post("/_test/reset", json=payload).status_code, 204)
+
+        release = self.post(
+            "/releases",
+            self.auth_idem("feed-token", "rel-k"),
+            {"package": "libz", "version": "1.0.0", "day": 0},
+        )
+        self.assertEqual(release.status_code, 201)
+
+        first_scan = self.post(
+            "/deployments/d1/scans",
+            self.auth_idem("scanner-token", "scan-k"),
+            {"day": 1, "packages": [{"package": "libz", "version": "1.0.0"}]},
+        )
+        self.assertEqual(first_scan.status_code, 200)
+
+        second_scan = self.post(
+            "/deployments/d2/scans",
+            self.auth_idem("scanner-token", "scan-k"),
+            {"day": 1, "packages": [{"package": "libz", "version": "1.0.0"}]},
+        )
+        self.assertEqual(second_scan.status_code, 409)
+        self.assertEqual(second_scan.get_json()["error"]["code"], "idempotency_key_reuse")
+
+        d2 = self.client.get("/deployments/d2", headers=self.auth("ops-token"))
+        self.assertEqual(d2.status_code, 200)
+        self.assertIsNone(d2.get_json()["deployment"]["last_scan_day"])
+
+    def test_import_rejects_mutated_document_and_keeps_state(self):
+        self.reset()
+
+        exported = self.client.get("/_test/export")
+        self.assertEqual(exported.status_code, 200)
+        doc = exported.get_json()
+        doc["state"]["active_tokens"] = {}
+
+        imported = self.client.post("/_test/import", json=doc)
+        self.assertEqual(imported.status_code, 422)
+        self.assertEqual(imported.get_json()["error"]["code"], "validation_failed")
+
+        summary = self.client.get("/summary", headers=self.auth("ops-token"))
+        self.assertEqual(summary.status_code, 200)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
