@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.pyo
+stage-*/data/
+.pytest_cache/
+.env
+.DS_Store
